@@ -120,6 +120,17 @@ The source tree is extracted by `tar` inside a networkless container as the serv
 
 Action `warm` (`prNumber` 0, no labels) fetches the base branch, requires its head to equal `sha`, and installs and builds it, so the first deployment of a new PR finds its caches ready. After each ready deployment or warm-up the manager deletes source trees that no slot uses (after six hours), and dependency sets and step outputs unused for `cacheDays`.
 
+## Base environment (`deploy-base`)
+
+An optional `baseEnvironment` keeps one long-lived deployment of the base branch head on fixed hosts, for example a shared test site that follows the integration branch:
+
+```json
+"baseEnvironment": {"name": "dev", "hosts": {"storefront": "example.xyz", "admin": "admin.example.xyz"},
+                    "runtimeEnv": {"APP_ENVIRONMENT": "dev"}}
+```
+
+`hosts` names one host per endpoint; `runtimeEnv` is merged over the project's `runtimeEnv`. Action `deploy-base` (`prNumber` 0, no labels) fetches the base branch, requires its head to equal `sha`, builds it and deploys it like an isolated PR slot: data lives under `<root>/base-<name>/slots/isolated`, is initialized once, and every later deployment backs it up with the previous image and runs the candidate's `migrate`. There is no PR lookup. Its route and container are named `preview-<project>-base-<name>`, outside the PR prefix, so it never counts toward `maxPreviews` and is never evicted. The hosts need DNS and certificates like any other route; the final health check goes through their public URLs.
+
 ## Application adapter contract
 
 The application repository supplies its adapter and includes it in the runtime image. The configured `helperCommand` accepts these appended commands:

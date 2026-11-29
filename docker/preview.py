@@ -78,18 +78,19 @@ def validate_request(value, repository):
         require(isinstance(value['githubToken'], str) and 20 <= len(value['githubToken']) <= 4096
                 and re.fullmatch(r'[\x21-\x7e]+', value['githubToken']), 'invalid GitHub credential')
     require(value['repository'] == repository, 'repository is not allowed')
-    require(value['action'] in ('deploy', 'stop', 'reset-db', 'refresh-dev-copy', 'warm'), 'invalid action')
-    if value['action'] == 'warm':
-        # Prepare the base branch's dependencies and build outputs, so a new PR's first deployment reuses them.
-        require(type(value['prNumber']) is int and value['prNumber'] == 0, 'warm takes PR number 0')
+    require(value['action'] in ('deploy', 'stop', 'reset-db', 'refresh-dev-copy', 'warm', 'deploy-base'), 'invalid action')
+    if value['action'] in ('warm', 'deploy-base'):
+        # warm: prepare the base branch's dependencies and build outputs, so a new PR's first deployment reuses them.
+        # deploy-base: deploy the base branch head to the configured base environment (fixed hosts, kept data).
+        require(type(value['prNumber']) is int and value['prNumber'] == 0, value['action'] + ' takes PR number 0')
     else:
         require(type(value['prNumber']) is int and 0 < value['prNumber'] < 2**31, 'invalid PR number')
     require(isinstance(value['sha'], str) and re.fullmatch('[0-9a-f]{40}', value['sha']), 'invalid SHA')
     require(isinstance(value['labels'], list) and len(value['labels']) <= 100
             and all(isinstance(label, str) and len(label) <= 100 for label in value['labels']), 'invalid labels')
-    if value['action'] == 'warm':
-        require(value['labels'] == [], 'warm takes no labels')
-        return None
+    if value['action'] in ('warm', 'deploy-base'):
+        require(value['labels'] == [], value['action'] + ' takes no labels')
+        return None if value['action'] == 'warm' else 'isolated'
     if value['action'] == 'stop':
         # Closing must clean up even if someone left conflicting mode labels behind.
         return 'isolated'
@@ -149,6 +150,18 @@ def config_from(path):
     require(isinstance(config['descriptorFields'], list) and config['descriptorFields'] and all(isinstance(field, str) for field in config['descriptorFields']), 'invalid descriptor fields')
     require(isinstance(config['forbiddenHosts'], list) and all(isinstance(host, str) for host in config['forbiddenHosts']), 'invalid forbidden hosts')
     require(isinstance(config['controlHostMarker'], str) and Path(config['controlHostMarker']).is_absolute(), 'invalid control host marker')
+    base = config.get('baseEnvironment')
+    if base is not None:
+        # One long-lived deployment of the base branch head on fixed hosts, with its own kept data (deploy-base).
+        require(isinstance(base, dict) and set(base) <= {'name', 'hosts', 'runtimeEnv'}, 'invalid baseEnvironment')
+        require(isinstance(base.get('name'), str) and re.fullmatch(r'[a-z][a-z0-9-]{0,39}', base['name']), 'invalid baseEnvironment name')
+        hosts = base.get('hosts')
+        require(isinstance(hosts, dict) and set(hosts) == {endpoint['name'] for endpoint in endpoints}, 'baseEnvironment needs one host per endpoint')
+        for host in hosts.values():
+            require(isinstance(host, str) and re.fullmatch(r'[a-z0-9]+(?:[.-][a-z0-9]+)*', host) and '.' in host, 'invalid baseEnvironment host')
+        require(len(set(hosts.values())) == len(hosts), 'duplicate baseEnvironment host')
+        extra = base.get('runtimeEnv', {})
+        require(isinstance(extra, dict) and all(re.fullmatch(r'[A-Z_][A-Z0-9_]*', key) and isinstance(value, str) for key, value in extra.items()), 'invalid baseEnvironment runtime environment')
     require(config.get('buildMode', 'image') in ('image', 'mount'), 'invalid buildMode')
     if config.get('buildMode') == 'mount':
         mount_config(config)
@@ -260,7 +273,13 @@ class Manager:
         except (OSError, ValueError):
             raise PreviewError('HTTP request failed') from None
 
+    @property
+    def base(self):
+        return bool(self.request) and self.request.get('action') == 'deploy-base'
+
     def github_current(self, *, stopping=False):
+        if self.base:
+            return  # no PR: fetch_current checks that sha is still the base branch head
         headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'preview-server',
                    'X-GitHub-Api-Version': '2022-11-28'}
         token = self.token
@@ -283,6 +302,8 @@ class Manager:
         require(database_mode(actual) == database_mode(self.request['labels']), 'database labels changed')
 
     def fetch_current(self):
+        if self.base:
+            return self.fetch_base()
         repo = self.c['sourceRepo']
         self.run([self.c['git'], '--git-dir', repo, 'fetch', '--no-tags', 'origin',
                   '+refs/pull/%s/head:refs/previews/%s/pr-%s' % (self.pr, self.c['project'], self.pr)], github_auth=True)
@@ -296,9 +317,14 @@ class Manager:
 
     @property
     def resource_name(self):
+        if self.base:
+            # Not under resource_prefix: the base environment never counts toward maxPreviews and is never evicted.
+            return 'preview-%s-base-%s' % (self.c['project'], self.c['baseEnvironment']['name'])
         return self.resource_prefix + str(self.pr)
 
     def urls(self):
+        if self.base:
+            return {name: 'https://' + host for name, host in self.c['baseEnvironment']['hosts'].items()}
         return {endpoint['name']: 'https://pr-%s.%s' % (self.pr, endpoint['domain'])
                 for endpoint in self.c['endpoints']}
 
@@ -316,6 +342,8 @@ class Manager:
 
     @property
     def pr_root(self):
+        if self.base:
+            return self.root / ('base-%s' % self.c['baseEnvironment']['name'])
         return self.root / ('pr-%s' % self.pr)
 
     def routes(self, upstream=None):
@@ -692,7 +720,7 @@ class Manager:
             return
         try:
             shas, keys = set(), set()
-            for path in self.root.glob('pr-*/slots/*/image.json'):
+            for path in [*self.root.glob('pr-*/slots/*/image.json'), *self.root.glob('base-*/slots/*/image.json')]:
                 with contextlib.suppress(Exception):
                     match = re.fullmatch(r'mount:([0-9a-f]{40}):([0-9a-f]{64})', read_json(path).get('image', ''))
                     if match:
@@ -838,7 +866,8 @@ class Manager:
         self.remove_network()
         self.docker('network', 'create', '--internal', '--driver', 'bridge', '--label', 'preview-server.managed=true', name)
         origins = self.urls()
-        environment = {**self.c['runtimeEnv'], 'PREVIEW_SHA': self.request['sha'],
+        extra = self.c['baseEnvironment'].get('runtimeEnv', {}) if self.base else {}
+        environment = {**self.c['runtimeEnv'], **extra, 'PREVIEW_SHA': self.request['sha'],
                        'PREVIEW_DATABASE_MODE': mode, 'PREVIEW_PORT': str(self.c['port'])}
         for endpoint in self.c['endpoints']:
             if endpoint.get('originEnv'):
@@ -906,8 +935,11 @@ class Manager:
                 self.build()
                 self.collect()
             return dict(state='warmed', sha=request['sha'], seconds=round(time.monotonic() - started, 1), build=self.build_summary)
+        if self.base:
+            require(self.c.get('baseEnvironment'), 'no baseEnvironment configured')
         self.pr_root.mkdir(mode=0o700, exist_ok=True)
-        with lock(locks / ('pr-%s.lock' % self.pr)), lock(locks / 'global.lock'):
+        own = ('base-%s.lock' % self.c['baseEnvironment']['name']) if self.base else ('pr-%s.lock' % self.pr)
+        with lock(locks / own), lock(locks / 'global.lock'):
             receipt_path = self.pr_root / 'receipt.json'
             self.receipt = read_json(receipt_path) if receipt_path.exists() else {}
             disruptive = False
@@ -936,7 +968,7 @@ class Manager:
                     self.shared_source(descriptor)
                 self.github_current()
                 self.fetch_current()
-                evicted = self.check_capacity()
+                evicted = [] if self.base else self.check_capacity()
                 disruptive = True
                 self.update_route()
                 self.stop_app()
