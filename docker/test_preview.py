@@ -132,6 +132,16 @@ class ManagerTests(unittest.TestCase):
         with self.assertRaises(preview.PreviewError):
             preview.config_from(path)
 
+    def test_health_check_sends_a_named_user_agent(self):
+        response = Mock(status=200, headers={'X-Preview-App-Sha': SHA})
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        self.manager.opener = Mock()
+        self.manager.opener.open.return_value = response
+        self.manager.wait_health('https://dev.example.com/api/health')
+        sent = self.manager.opener.open.call_args.args[0]
+        self.assertEqual(sent.get_header('User-agent'), 'preview-server')
+
     def test_base_environment_runtime_environment_and_routes(self):
         manager = preview.Manager(self.base_config())
         manager.request, manager.pr = dict(repository=REPO, prNumber=0, sha=SHA, action='deploy-base', labels=[]), 0
