@@ -904,7 +904,8 @@ class Manager:
 
     def wait_health(self, url, sha_header=False, host=None):
         deadline = time.monotonic() + self.c['healthTimeout']
-        request = urllib.request.Request(url, headers={'Host': host} if host else {})
+        # A named User-Agent: Cloudflare's proxy answers urllib's default one with 403.
+        request = urllib.request.Request(url, headers={'User-Agent': 'preview-server', **({'Host': host} if host else {})})
         while True:
             try:
                 with self.opener.open(request, timeout=5) as response:
