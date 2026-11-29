@@ -63,6 +63,61 @@ class ManagerTests(unittest.TestCase):
         manager.wait_health = Mock()
         return req
 
+    def base_config(self):
+        config = copy.deepcopy(self.config)
+        config['baseEnvironment'] = dict(name='dev', hosts=dict(web='dev.example.com', admin='admin.dev.example.com'),
+                                         runtimeEnv=dict(APP_ENVIRONMENT='dev'))
+        return config
+
+    def test_base_environment_config_and_request_validation(self):
+        base = dict(repository=REPO, prNumber=0, sha=SHA, action='deploy-base', labels=[])
+        self.assertEqual(preview.validate_request(base, REPO), 'isolated')
+        for bad in (dict(base, prNumber=7), dict(base, labels=['preview:db-dev-shared'])):
+            with self.subTest(bad=bad), self.assertRaises(preview.PreviewError):
+                preview.validate_request(bad, REPO)
+        path = self.root / 'base-config.json'
+        good = self.base_config()
+        for broken in (dict(name='Dev', hosts=good['baseEnvironment']['hosts']), dict(name='dev', hosts=dict(web='dev.example.com')),
+                       dict(name='dev', hosts=dict(web='same.example.com', admin='same.example.com')),
+                       dict(name='dev', hosts=good['baseEnvironment']['hosts'], runtimeEnv={'bad key': 'x'})):
+            path.write_text(json.dumps(dict(good, baseEnvironment=broken)))
+            with self.subTest(broken=broken), self.assertRaises(preview.PreviewError):
+                preview.config_from(path)
+
+    def test_deploy_base_uses_fixed_hosts_kept_data_and_no_pr(self):
+        manager = preview.Manager(self.base_config())
+        req = dict(repository=REPO, prNumber=0, sha=SHA, action='deploy-base', labels=[])
+        manager.http = Mock(side_effect=AssertionError('no GitHub PR lookup for the base environment'))
+        manager.fetch_base = Mock()
+        manager.build = Mock(return_value='candidate')
+        manager.helper = Mock(return_value=DESCRIPTOR)
+        manager.check_capacity = Mock(side_effect=AssertionError('the base environment is never evicted or counted'))
+        manager.update_route = Mock()
+        manager.stop_app = Mock()
+        manager.remove_network = Mock()
+        manager.start_app = Mock(return_value='10.0.0.2:8080')
+        manager.wait_health = Mock()
+        result = manager.handle(req)
+        self.assertEqual(result['state'], 'ready')
+        self.assertEqual(result['urls'], dict(web='https://dev.example.com', admin='https://admin.dev.example.com'))
+        self.assertGreaterEqual(manager.fetch_base.call_count, 2)
+        self.assertEqual(manager.resource_name, 'preview-widgets-base-dev')
+        self.assertFalse(manager.resource_name.startswith(manager.resource_prefix))
+        self.assertTrue((self.root / 'base-dev/slots/isolated/image.json').is_file())
+        self.assertEqual([c.args[1] for c in manager.helper.call_args_list], ['schema', 'init'])
+        # A second deployment backs up the kept data and migrates it instead of seeding again.
+        manager.helper.reset_mock()
+        manager.request = None
+        manager.handle(dict(req, sha=OTHER))
+        self.assertEqual([c.args[1] for c in manager.helper.call_args_list], ['schema', 'copy', 'migrate'])
+        self.assertTrue(list((self.root / 'base-dev/backups').iterdir()))
+
+    def test_base_environment_runtime_environment_and_routes(self):
+        manager = preview.Manager(self.base_config())
+        manager.request, manager.pr = dict(repository=REPO, prNumber=0, sha=SHA, action='deploy-base', labels=[]), 0
+        self.assertEqual(manager.routes('10.0.0.2:8080')['match'], [{'host': ['dev.example.com', 'admin.dev.example.com']}])
+        self.assertEqual(manager.pr_root, self.root / 'base-dev')
+
     def test_strict_request_and_no_host_commands(self):
         for changes in ({'prNumber': True}, {'sha': '../../bad'}, {'repository': 'evil/repo'},
                         {'command': 'id'}, {'path': '/etc'}, {'action': 'shell'}, {'labels': 'label'}):
