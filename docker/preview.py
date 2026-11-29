@@ -153,13 +153,17 @@ def config_from(path):
     base = config.get('baseEnvironment')
     if base is not None:
         # One long-lived deployment of the base branch head on fixed hosts, with its own kept data (deploy-base).
-        require(isinstance(base, dict) and set(base) <= {'name', 'hosts', 'runtimeEnv'}, 'invalid baseEnvironment')
+        require(isinstance(base, dict) and set(base) <= {'name', 'hosts', 'runtimeEnv', 'publicHealth'}, 'invalid baseEnvironment')
         require(isinstance(base.get('name'), str) and re.fullmatch(r'[a-z][a-z0-9-]{0,39}', base['name']), 'invalid baseEnvironment name')
         hosts = base.get('hosts')
         require(isinstance(hosts, dict) and set(hosts) == {endpoint['name'] for endpoint in endpoints}, 'baseEnvironment needs one host per endpoint')
         for host in hosts.values():
             require(isinstance(host, str) and re.fullmatch(r'[a-z0-9]+(?:[.-][a-z0-9]+)*', host) and '.' in host, 'invalid baseEnvironment host')
         require(len(set(hosts.values())) == len(hosts), 'duplicate baseEnvironment host')
+        public = base.get('publicHealth', list(hosts))
+        # Endpoints whose public URL answers the health check; one behind an access gateway (for example Cloudflare
+        # Access) is checked only on the private upstream.
+        require(isinstance(public, list) and set(public) <= set(hosts), 'invalid baseEnvironment publicHealth')
         extra = base.get('runtimeEnv', {})
         require(isinstance(extra, dict) and all(re.fullmatch(r'[A-Z_][A-Z0-9_]*', key) and isinstance(value, str) for key, value in extra.items()), 'invalid baseEnvironment runtime environment')
     require(config.get('buildMode', 'image') in ('image', 'mount'), 'invalid buildMode')
@@ -979,8 +983,10 @@ class Manager:
                 self.fetch_current()
                 self.update_route(upstream)
                 urls = self.urls()
-                for url in urls.values():
-                    self.wait_health(url + self.c['healthPath'], sha_header=True)
+                public = self.c['baseEnvironment'].get('publicHealth', list(urls)) if self.base else list(urls)
+                for name, url in urls.items():
+                    if name in public:
+                        self.wait_health(url + self.c['healthPath'], sha_header=True)
                 result = self.event('ready', image=image, upstream=upstream, databaseMode=mode, urls=urls, evictedPreviews=evicted)
                 self.collect()
                 return result

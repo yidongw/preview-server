@@ -100,6 +100,7 @@ class ManagerTests(unittest.TestCase):
         result = manager.handle(req)
         self.assertEqual(result['state'], 'ready')
         self.assertEqual(result['urls'], dict(web='https://dev.example.com', admin='https://admin.dev.example.com'))
+        self.assertEqual(len(manager.wait_health.call_args_list), 2)
         self.assertGreaterEqual(manager.fetch_base.call_count, 2)
         self.assertEqual(manager.resource_name, 'preview-widgets-base-dev')
         self.assertFalse(manager.resource_name.startswith(manager.resource_prefix))
@@ -111,6 +112,25 @@ class ManagerTests(unittest.TestCase):
         manager.handle(dict(req, sha=OTHER))
         self.assertEqual([c.args[1] for c in manager.helper.call_args_list], ['schema', 'copy', 'migrate'])
         self.assertTrue(list((self.root / 'base-dev/backups').iterdir()))
+
+    def test_base_environment_public_health_skips_gated_endpoints(self):
+        config = self.base_config()
+        config['baseEnvironment']['publicHealth'] = ['web']
+        manager = preview.Manager(config)
+        manager.fetch_base = Mock()
+        manager.build = Mock(return_value='candidate')
+        manager.helper = Mock(return_value=DESCRIPTOR)
+        manager.update_route = Mock()
+        manager.stop_app = Mock()
+        manager.remove_network = Mock()
+        manager.start_app = Mock(return_value='10.0.0.2:8080')
+        manager.wait_health = Mock()
+        manager.handle(dict(repository=REPO, prNumber=0, sha=SHA, action='deploy-base', labels=[]))
+        self.assertEqual([c.args[0] for c in manager.wait_health.call_args_list], ['https://dev.example.com/api/health'])
+        path = self.root / 'public-health.json'
+        path.write_text(json.dumps(dict(config, baseEnvironment=dict(config['baseEnvironment'], publicHealth=['other']))))
+        with self.assertRaises(preview.PreviewError):
+            preview.config_from(path)
 
     def test_base_environment_runtime_environment_and_routes(self):
         manager = preview.Manager(self.base_config())
