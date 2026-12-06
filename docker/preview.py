@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 import uuid
@@ -23,6 +24,16 @@ import uuid
 
 class PreviewError(Exception):
     pass
+
+
+def failure_reason(error):
+    """What the private journal keeps about a failed request. A PreviewError's message is already safe for the caller;
+    any other error keeps only its type and where it was raised, never its text, which may quote commands or data."""
+    if isinstance(error, PreviewError):
+        return str(error)[:300]
+    frames = traceback.extract_tb(error.__traceback__)
+    where = ' at %s:%s' % (frames[-1].name, frames[-1].lineno) if frames else ''
+    return type(error).__name__ + where
 
 
 def require(condition, message):
@@ -991,7 +1002,7 @@ class Manager:
                 result = self.event('ready', image=image, upstream=upstream, databaseMode=mode, urls=urls, evictedPreviews=evicted)
                 self.collect()
                 return result
-            except Exception:
+            except Exception as error:
                 if disruptive:
                     # Try every cleanup even if Caddy is unavailable. Never restart an old image
                     # after migration; data and backups survive.
@@ -1000,7 +1011,7 @@ class Manager:
                             cleanup()
                         except Exception:
                             cleanup_required = True
-                self.event('failed', databaseMode=mode, cleanupRequired=cleanup_required)
+                self.event('failed', databaseMode=mode, cleanupRequired=cleanup_required, reason=failure_reason(error))
                 raise
 
 

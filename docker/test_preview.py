@@ -264,6 +264,18 @@ class ManagerTests(unittest.TestCase):
         self.manager.start_app.assert_not_called()
         self.assertEqual(self.manager.stop_app.call_count, 2)
         self.assertEqual(read_json(self.manager.pr_root / 'receipt.json')['state'], 'failed')
+        self.assertEqual(read_json(self.manager.pr_root / 'receipt.json')['reason'], 'migration failed')
+
+    def test_failure_reason_keeps_the_type_and_place_of_other_errors_never_their_text(self):
+        req = self.mock_lifecycle()
+        self.manager.start_app = Mock(side_effect=ValueError('PASSWORD=secret'))
+        with self.assertRaises(ValueError):
+            self.manager.handle(req)
+        receipt = read_json(self.manager.pr_root / 'receipt.json')
+        self.assertEqual(receipt['state'], 'failed')
+        self.assertTrue(receipt['reason'].startswith('ValueError at '), receipt['reason'])
+        journal = (self.manager.root / 'journal.jsonl').read_text()
+        self.assertNotIn('secret', journal)
 
     def test_mode_switch_retains_both_slots_and_push_reuses_data(self):
         self.manager.helper = Mock()
