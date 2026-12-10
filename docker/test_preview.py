@@ -148,6 +148,20 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(manager.routes('10.0.0.2:8080')['match'], [{'host': ['dev.example.com', 'admin.dev.example.com']}])
         self.assertEqual(manager.pr_root, self.root / 'base-dev')
 
+    def test_base_environment_route_is_published_when_pr_slots_are_full(self):
+        manager = preview.Manager(self.base_config())
+        manager.request, manager.pr = dict(repository=REPO, prNumber=0, sha=SHA, action='deploy-base', labels=[]), 0
+        manager.c['maxPreviews'] = 2
+        routes = [{'@id': 'preview-widgets-pr-43'}, {'@id': 'preview-widgets-pr-44'}]
+        manager.http = Mock(return_value=copy.deepcopy(routes))
+        manager.update_route('10.0.0.2:8080')
+        sent = manager.http.call_args.kwargs['body']
+        self.assertEqual([route['@id'] for route in sent], ['preview-widgets-base-dev'] + [route['@id'] for route in routes])
+        self.manager.c['maxPreviews'] = 2
+        self.manager.http = Mock(return_value=copy.deepcopy(routes))
+        with self.assertRaisesRegex(preview.PreviewError, 'preview capacity reached'):
+            self.manager.update_route('10.0.0.3:8080')
+
     def test_strict_request_and_no_host_commands(self):
         for changes in ({'prNumber': True}, {'sha': '../../bad'}, {'repository': 'evil/repo'},
                         {'command': 'id'}, {'path': '/etc'}, {'action': 'shell'}, {'labels': 'label'}):

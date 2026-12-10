@@ -374,8 +374,9 @@ class Manager:
         route_id = self.resource_name
         routes = [route for route in routes if route.get('@id') not in (route_id, 'evicted-' + route_id)]
         if upstream is not None:
+            # The base environment is outside maxPreviews: full PR slots must never keep it offline.
             live = sum(str(route.get('@id', '')).startswith(self.resource_prefix) for route in routes)
-            require(live < self.c['maxPreviews'], 'preview capacity reached')
+            require(self.base or live < self.c['maxPreviews'], 'preview capacity reached')
             routes.insert(0, self.routes(upstream))
         # PATCH replaces an existing key; PUT creates and rejects existing routes with HTTP 409.
         self.http(endpoint, method='PATCH', body=routes)
