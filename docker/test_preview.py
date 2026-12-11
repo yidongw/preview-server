@@ -849,6 +849,29 @@ class MountModeTests(unittest.TestCase):
         self.assertFalse((self.root / 'mount/src' / (OTHER + '.json')).exists())
         self.assertTrue(list((self.root / 'mount/steps/server').iterdir()))
 
+    def test_collect_drops_sources_of_stopped_and_evicted_previews(self):
+        used = self.manager.build_mount()
+        for number, state in ((42, 'stopped'), (43, 'evicted')):
+            slot = self.root / ('pr-%d/slots/isolated' % number)
+            slot.mkdir(parents=True)
+            preview.atomic_json(slot / 'image.json', dict(image=used, sha=SHA))
+            preview.atomic_json(slot.parent.parent / 'receipt.json', dict(state=state, image=used))
+        self.manager.request = dict(request(), sha='c' * 40)
+        stale = time.time() - 7 * 3600
+        for item in (self.root / 'mount/src').iterdir():
+            os.utime(item, (stale, stale), follow_symlinks=False)
+        self.manager.collect()
+        self.assertFalse((self.root / 'mount/src' / SHA).exists())
+        # A failed update leaves the previous app running, so its slot still pins the source tree.
+        preview.atomic_json(self.root / 'pr-42/receipt.json', dict(state='failed', image=used))
+        self.manager.request = dict(request(), sha=SHA)
+        self.manager.build_mount()
+        self.manager.request = dict(request(), sha='c' * 40)
+        for item in (self.root / 'mount/src').iterdir():
+            os.utime(item, (stale, stale), follow_symlinks=False)
+        self.manager.collect()
+        self.assertTrue((self.root / 'mount/src' / SHA).is_dir())
+
 
 def read_json(path):
     return json.loads(path.read_text())

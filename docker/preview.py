@@ -738,6 +738,11 @@ class Manager:
             shas, keys = set(), set()
             for path in [*self.root.glob('pr-*/slots/*/image.json'), *self.root.glob('base-*/slots/*/image.json')]:
                 with contextlib.suppress(Exception):
+                    # A stopped or evicted preview keeps its slot files but runs nothing; a redeploy rebuilds from
+                    # the PR head. Counting those slots kept every source tree ever built and filled the disk.
+                    receipt = path.parent.parent.parent / 'receipt.json'
+                    if receipt.exists() and read_json(receipt).get('state') in ('stopped', 'evicted'):
+                        continue
                     match = re.fullmatch(r'mount:([0-9a-f]{40}):([0-9a-f]{64})', read_json(path).get('image', ''))
                     if match:
                         shas.add(match[1])
